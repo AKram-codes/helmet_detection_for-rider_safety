@@ -96,7 +96,7 @@ class DetectionGUI:
             self.sidebar, text="Process Video", command=self.process_video, corner_radius=12, height=40
         ).pack(fill="x", padx=14, pady=6)
         ctk.CTkButton(
-            self.sidebar, text="Live Detection", command=self.live_detection, corner_radius=12, height=40
+            self.sidebar, text="Live Detection", command=self.use_webcam, corner_radius=12, height=40
         ).pack(fill="x", padx=14, pady=6)
 
         self.stop_btn = ctk.CTkButton(
@@ -407,38 +407,88 @@ class DetectionGUI:
         self.append_result("Video processing done\n")
         self.show_detected_plates()
 
+    def draw_detection_box(self, frame, x1, y1, x2, y2, has_helmet, rider_idx):
+        color = (0, 200, 0) if has_helmet else (0, 0, 255)
+        label = f"Rider {rider_idx}: {'Helmet' if has_helmet else 'No Helmet'}"
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(
+            frame,
+            label,
+            (x1, max(20, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
+
     # ---------------- LIVE DETECTION ----------------
-    def live_detection(self):
+    def use_webcam(self):
         cap = cv2.VideoCapture(0)
+
         if not cap.isOpened():
-            messagebox.showerror("Error", "Unable to access camera")
+            messagebox.showerror("Error", "Could not access webcam")
             return
 
         self.is_processing = True
         self.stop_btn.configure(state=tk.NORMAL)
         self.detected_plates = []
+
         self.result_text.delete(1.0, tk.END)
-        self.append_result("Live detection started\n")
+        self.append_result("Webcam started...\nPress Stop to exit\n\n")
+
+        rider_count_total = 0
 
         while cap.isOpened() and self.is_processing:
             ret, frame = cap.read()
             if not ret:
                 break
 
-            # Always show "No rider detected" at the top of the live stream.
-            self.result_text.delete(1.0, tk.END)
-            self.append_result("No rider detected\n")
-            cv2.putText(
-                frame,
-                "No rider detected",
-                (12, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.9,
-                (0, 0, 255),
-                2,
-                cv2.LINE_AA,
-            )
+            results = self.rider_model(frame)
+            rider_count = 0
 
+            if results and results[0].boxes is not None:
+                for box in results[0].boxes:
+                    rider_count += 1
+                    x1, y1, x2, y2 = map(int, box.xyxy[0])
+                    rider = frame[y1:y2, x1:x2]
+
+                    if rider.size == 0:
+                        continue
+
+                    helmet_results = self.helmet_model(rider)
+                    has_helmet = False
+
+                    if helmet_results and helmet_results[0].boxes is not None:
+                        for h in helmet_results[0].boxes:
+                            if int(h.cls) == 0:
+                                has_helmet = True
+                                break
+
+                    # Draw detection box with helmet status
+                    self.draw_detection_box(frame, x1, y1, x2, y2, has_helmet, rider_count)
+
+                    if not has_helmet:
+                        rider_count_total += 1
+                        self.append_result(f"Rider {rider_count_total}: NO HELMET DETECTED\n")
+
+                        plate_results = self.plate_model(rider)
+                        plate_found = False
+
+                        if plate_results and plate_results[0].boxes is not None and len(plate_results[0].boxes) > 0:
+                            # Only take first detected plate
+                            p = plate_results[0].boxes[0]
+                            text, plate_img = self.extract_text_from_plate(rider, p)
+                            if text:
+                                self.detected_plates.append((text, plate_img))
+                                self.append_result(f"Number Plate: {text}\n")
+                                plate_found = True
+
+                        if not plate_found:
+                            self.append_result("Number Plate: Not detected\n")
+                        self.append_result("\n")
+
+            # Display
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             img = Image.fromarray(frame_rgb).resize((500, 400))
             self.current_image = ImageTk.PhotoImage(img)
@@ -450,7 +500,9 @@ class DetectionGUI:
         cap.release()
         self.is_processing = False
         self.stop_btn.configure(state=tk.DISABLED)
-        self.append_result("Live detection stopped\n")
+
+        self.append_result(f"\nWebcam stopped\nTotal violations detected: {rider_count_total}\n")
+        self.show_detected_plates()
 
     # ---------------- STOP ----------------
     def stop_processing(self):
